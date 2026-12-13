@@ -29,7 +29,8 @@ create table if not exists public.perfis (
   papel papel not null default 'aluno',
   pontos integer not null default 0 check (pontos >= 0),
   avatar jsonb,
-  tema text not null default 'escuro' check (tema in ('escuro', 'claro')),
+  -- aparência do app: { tema, fundo, botoes, icones, fonte, efeito }
+  visual jsonb not null default '{}',
   categorias_silenciadas text[] not null default '{}',
   ultimo_checkin date,
   criado_em timestamptz not null default now()
@@ -70,7 +71,7 @@ create trigger ao_criar_usuario
 -- O aluno só pode editar estes campos do próprio perfil (nunca pontos ou papel).
 alter table perfis enable row level security;
 revoke update on perfis from authenticated;
-grant update (nome, curso, semestre, avatar, tema, categorias_silenciadas) on perfis to authenticated;
+grant update (nome, curso, semestre, avatar, visual, categorias_silenciadas) on perfis to authenticated;
 
 drop policy if exists perfis_ler on perfis;
 create policy perfis_ler on perfis for select to authenticated using (true);
@@ -418,14 +419,51 @@ drop policy if exists eventos_campus_admin on eventos;
 create policy eventos_campus_admin on eventos for all to authenticated using (dono_id is null and eh_admin()) with check (dono_id is null and eh_admin());
 
 -- ---------------------------------------------------------------- loja
+-- Só itens pagos ficam aqui; os grátis existem só no app (src/lib/catalogo.ts).
+-- O id é "categoria:valor", o mesmo formato usado no avatar e no visual do perfil.
+-- Os dados vêm de supabase/seed-loja.sql (gerado por scripts/gerar-seed-loja.mjs).
 create table if not exists public.itens_loja (
-  id text primary key,
+  id text primary key check (id = categoria || ':' || valor),
+  categoria text not null check (categoria in (
+    'roupa', 'calca', 'calcado', 'cabeca', 'rosto', 'pescoco', 'costas', 'mao', 'mascote',
+    'fundo', 'tema', 'botoes', 'icones', 'fonte', 'efeito')),
+  valor text not null check (valor ~ '^[a-z0-9_]{1,24}$'),
   nome text not null,
   descricao text not null default '',
-  tipo text not null check (tipo in ('acessorio', 'fundo', 'tema')),
   preco integer not null check (preco > 0),
+  promo smallint not null default 0 check (promo between 0 and 90),
+  raridade text not null default 'comum' check (raridade in ('comum', 'raro', 'epico', 'lendario')),
   ativo boolean not null default true
 );
+create table if not exists public.pacotes (
+  id text primary key check (id ~ '^pacote:[a-z0-9_]{1,24}$'),
+  nome text not null,
+  descricao text not null default '',
+  desconto smallint not null check (desconto between 1 and 90),
+  raridade text not null default 'raro' check (raridade in ('comum', 'raro', 'epico', 'lendario')),
+  ativo boolean not null default true
+);
+create table if not exists public.pacote_itens (
+  pacote_id text references pacotes (id) on delete cascade,
+  item_id text references itens_loja (id) on delete cascade,
+  primary key (pacote_id, item_id)
+);
+alter table pacotes enable row level security;
+alter table pacote_itens enable row level security;
+drop policy if exists pacotes_ler on pacotes;
+create policy pacotes_ler on pacotes for select to authenticated using (ativo or eh_admin());
+drop policy if exists pacotes_admin on pacotes;
+create policy pacotes_admin on pacotes for all to authenticated using (eh_admin()) with check (eh_admin());
+drop policy if exists pacote_itens_ler on pacote_itens;
+create policy pacote_itens_ler on pacote_itens for select to authenticated using (true);
+drop policy if exists pacote_itens_admin on pacote_itens;
+create policy pacote_itens_admin on pacote_itens for all to authenticated using (eh_admin()) with check (eh_admin());
+
+-- preço com promoção (mesma conta do app: precoFinal)
+create or replace function public.preco_item(i itens_loja) returns integer
+language sql immutable as $$
+  select round(i.preco * (100 - i.promo) / 100.0)::integer;
+$$;
 create table if not exists public.inventario (
   usuario_id uuid references perfis (id) on delete cascade,
   item_id text references itens_loja (id),
@@ -443,7 +481,7 @@ create policy inventario_ler on inventario for select to authenticated using (us
 
 create or replace function public.comprar_item(p_item text) returns integer
 language plpgsql security definer set search_path = public as $$
-declare v_item itens_loja; v_saldo integer;
+declare v_item itens_loja; v_saldo integer; v_preco integer;
 begin
   if auth.uid() is null then raise exception 'Entre primeiro.'; end if;
   select * into v_item from itens_loja where id = p_item and ativo;
@@ -451,56 +489,74 @@ begin
   if exists (select 1 from inventario where usuario_id = auth.uid() and item_id = p_item) then
     raise exception 'Você já tem este item.';
   end if;
+  v_preco := preco_item(v_item);
   select pontos into v_saldo from perfis where id = auth.uid() for update;
-  if v_saldo < v_item.preco then raise exception 'Pontos insuficientes.'; end if;
-  perform _mover_pontos(auth.uid(), -v_item.preco, 'Compra: ' || v_item.nome, p_item);
+  if v_saldo < v_preco then raise exception 'Pontos insuficientes.'; end if;
+  perform _mover_pontos(auth.uid(), -v_preco, 'Loja: ' || v_item.nome, p_item);
   insert into inventario (usuario_id, item_id) values (auth.uid(), p_item);
-  return v_saldo - v_item.preco;
+  return v_saldo - v_preco;
 end $$;
 
--- Avatar e tema só podem usar itens que a pessoa possui.
+-- Pacote: cobra só os itens que faltam, com o desconto do pacote.
+create or replace function public.comprar_pacote(p_pacote text) returns integer
+language plpgsql security definer set search_path = public as $$
+declare v_pacote pacotes; v_soma integer; v_preco integer; v_saldo integer;
+begin
+  if auth.uid() is null then raise exception 'Entre primeiro.'; end if;
+  select * into v_pacote from pacotes where id = p_pacote and ativo;
+  if not found then raise exception 'Pacote não encontrado.'; end if;
+  select pontos into v_saldo from perfis where id = auth.uid() for update;
+  select coalesce(sum(preco_item(i)), 0) into v_soma
+  from pacote_itens pi join itens_loja i on i.id = pi.item_id
+  where pi.pacote_id = p_pacote and i.ativo
+    and not exists (select 1 from inventario v where v.usuario_id = auth.uid() and v.item_id = i.id);
+  if v_soma = 0 then raise exception 'Você já tem tudo deste pacote.'; end if;
+  v_preco := round(v_soma * (100 - v_pacote.desconto) / 100.0)::integer;
+  if v_saldo < v_preco then raise exception 'Pontos insuficientes.'; end if;
+  perform _mover_pontos(auth.uid(), -v_preco, 'Loja: ' || v_pacote.nome, p_pacote);
+  insert into inventario (usuario_id, item_id)
+  select auth.uid(), pi.item_id from pacote_itens pi join itens_loja i on i.id = pi.item_id
+  where pi.pacote_id = p_pacote and i.ativo
+  on conflict do nothing;
+  return v_saldo - v_preco;
+end $$;
+
+-- Avatar e visual só podem usar itens pagos que a pessoa possui.
+-- Cada par chave/valor vira um id "chave:valor"; se esse id existe na loja, precisa estar no inventário.
 create or replace function public.validar_perfil() returns trigger
 language plpgsql security definer set search_path = public as $$
-declare v_item text;
+declare v_par record;
 begin
-  v_item := case new.avatar ->> 'acessorio'
-    when 'oculos' then 'acessorio-oculos' when 'bone' then 'acessorio-bone'
-    when 'fone' then 'acessorio-fone' when 'coroa' then 'acessorio-coroa' else null end;
-  if v_item is not null and not exists (select 1 from inventario where usuario_id = new.id and item_id = v_item) then
-    raise exception 'Acessório não comprado.';
-  end if;
-  v_item := case new.avatar ->> 'fundo'
-    when 'campus' then 'fundo-campus' when 'por_do_sol' then 'fundo-por-do-sol'
-    when 'oceano' then 'fundo-oceano' else null end;
-  if v_item is not null and not exists (select 1 from inventario where usuario_id = new.id and item_id = v_item) then
-    raise exception 'Fundo não comprado.';
-  end if;
-  if new.tema = 'claro' and not exists (select 1 from inventario where usuario_id = new.id and item_id = 'tema-claro') then
-    raise exception 'Tema não comprado.';
-  end if;
-  if new.avatar is not null and pg_column_size(new.avatar) > 2000 then
+  if new.avatar is not null and (jsonb_typeof(new.avatar) <> 'object' or pg_column_size(new.avatar) > 2000) then
     raise exception 'Avatar inválido.';
   end if;
+  if jsonb_typeof(new.visual) <> 'object' or pg_column_size(new.visual) > 600 then
+    raise exception 'Visual inválido.';
+  end if;
+  for v_par in
+    select key, value from jsonb_each_text(coalesce(new.avatar, '{}'))
+    union all
+    select key, value from jsonb_each_text(new.visual)
+  loop
+    if v_par.value !~ '^[#a-z0-9_]{1,24}$' then
+      raise exception 'Valor inválido em %.', v_par.key;
+    end if;
+    if exists (select 1 from itens_loja where id = v_par.key || ':' || v_par.value)
+       and not exists (select 1 from inventario where usuario_id = new.id and item_id = v_par.key || ':' || v_par.value) then
+      raise exception 'Item não comprado: %.', v_par.key || ':' || v_par.value;
+    end if;
+  end loop;
   return new;
 end $$;
 drop trigger if exists validar_perfil on perfis;
 create trigger validar_perfil before update on perfis for each row execute function public.validar_perfil();
 
 -- ---------------------------------------------------------------- permissões das funções
-revoke execute on function public.checkin_diario, public.responder_quiz, public.enviar_feedback, public.comprar_item from public, anon;
-grant execute on function public.checkin_diario, public.responder_quiz, public.enviar_feedback, public.comprar_item to authenticated;
+revoke execute on function public.checkin_diario, public.responder_quiz, public.enviar_feedback, public.comprar_item, public.comprar_pacote from public, anon;
+grant execute on function public.checkin_diario, public.responder_quiz, public.enviar_feedback, public.comprar_item, public.comprar_pacote to authenticated;
 
 -- ---------------------------------------------------------------- dados iniciais
-insert into itens_loja (id, nome, descricao, tipo, preco) values
-  ('acessorio-oculos', 'Óculos', 'Armação clássica para o avatar.', 'acessorio', 40),
-  ('acessorio-bone', 'Boné', 'Aba reta, escolha a cor no editor.', 'acessorio', 60),
-  ('acessorio-fone', 'Fone gamer', 'Para quem vive nos Jogos.Alu.', 'acessorio', 80),
-  ('acessorio-coroa', 'Coroa', 'Item raro para quem domina os desafios.', 'acessorio', 250),
-  ('fundo-campus', 'Fundo Campus', 'Verde do campus atrás do avatar.', 'fundo', 30),
-  ('fundo-por-do-sol', 'Fundo Pôr do sol', 'O fim de tarde de Irecê.', 'fundo', 50),
-  ('fundo-oceano', 'Fundo Oceano', 'Azul profundo.', 'fundo', 50),
-  ('tema-claro', 'Tema claro', 'Deixa o app com fundo claro.', 'tema', 70)
-on conflict (id) do nothing;
+-- Itens e pacotes da loja: rode também supabase/seed-loja.sql.
 
 insert into salas (nome, tipo, semestre)
 select v.nome, v.tipo::tipo_sala, v.semestre
