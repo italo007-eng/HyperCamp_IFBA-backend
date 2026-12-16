@@ -576,5 +576,7 @@ where not exists (select 1 from salas s where s.nome = v.nome and s.tipo <> 'gru
 --   update perfis set papel = 'admin' where email = 'seu.email@ifba.edu.br';
 -- (esse update funciona no SQL Editor, que roda como dono do banco; pelo app é bloqueado.)
 
--- Realtime para o chat:
---   alter publication supabase_realtime add table mensagens;
+-- Realtime para o chat: mensagens novas chegam na hora (respeitando as políticas acima).
+do $$ begin
+  alter publication supabase_realtime add table public.mensagens;
+exception when duplicate_object or undefined_object then null; end $$;
