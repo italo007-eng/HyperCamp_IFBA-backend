@@ -461,7 +461,7 @@ create policy pacote_itens_admin on pacote_itens for all to authenticated using 
 
 -- preço com promoção (mesma conta do app: precoFinal)
 create or replace function public.preco_item(i itens_loja) returns integer
-language sql immutable as $$
+language sql immutable set search_path = public as $$
   select round(i.preco * (100 - i.promo) / 100.0)::integer;
 $$;
 create table if not exists public.inventario (
@@ -554,6 +554,14 @@ create trigger validar_perfil before update on perfis for each row execute funct
 -- ---------------------------------------------------------------- permissões das funções
 revoke execute on function public.checkin_diario, public.responder_quiz, public.enviar_feedback, public.comprar_item, public.comprar_pacote from public, anon;
 grant execute on function public.checkin_diario, public.responder_quiz, public.enviar_feedback, public.comprar_item, public.comprar_pacote to authenticated;
+
+-- Funções usadas pelas políticas: só para quem entrou (as políticas são todas "to authenticated").
+revoke execute on function public.eh_admin, public.eh_equipe, public.pode_ver_sala from public, anon;
+grant execute on function public.eh_admin, public.eh_equipe, public.pode_ver_sala to authenticated;
+
+-- Funções de gatilho: rodam sozinhas no banco, ninguém precisa chamá-las pela API.
+revoke execute on function public.ao_criar_usuario, public.ao_criar_sala, public.limite_mensagens, public.validar_perfil
+  from public, anon, authenticated;
 
 -- ---------------------------------------------------------------- dados iniciais
 -- Itens e pacotes da loja: rode também supabase/seed-loja.sql.
