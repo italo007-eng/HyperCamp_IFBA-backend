@@ -46,26 +46,36 @@ language sql stable security definer set search_path = public as $$
   select exists (select 1 from perfis where id = auth.uid() and papel in ('monitor', 'professor', 'admin'));
 $$;
 
--- Bloqueia cadastro fora do domínio e cria o perfil automaticamente.
-create or replace function public.ao_criar_usuario() returns trigger
+-- Bloqueia cadastro fora do domínio (antes de gravar o usuário).
+create or replace function public.validar_email_usuario() returns trigger
 language plpgsql security definer set search_path = public as $$
 begin
   if new.email is null or new.email !~* '@([a-z0-9-]+\.)*ifba\.edu\.br$' then
     raise exception 'Somente e-mails institucionais @ifba.edu.br podem entrar.';
   end if;
+  return new;
+end $$;
+
+-- Cria o perfil depois que o usuário existe em auth.users (o perfil aponta para ele).
+create or replace function public.ao_criar_usuario() returns trigger
+language plpgsql security definer set search_path = public as $$
+declare v_nome text;
+begin
+  v_nome := left(trim(coalesce(nullif(new.raw_user_meta_data ->> 'full_name', ''), split_part(new.email, '@', 1))), 60);
+  if char_length(v_nome) < 2 then v_nome := split_part(new.email, '@', 1); end if;
   insert into perfis (id, email, nome)
-  values (
-    new.id,
-    lower(new.email),
-    left(coalesce(new.raw_user_meta_data ->> 'full_name', split_part(new.email, '@', 1)), 60)
-  )
+  values (new.id, lower(new.email), v_nome)
   on conflict (id) do nothing;
   return new;
 end $$;
 
 drop trigger if exists ao_criar_usuario on auth.users;
+drop trigger if exists validar_email_usuario on auth.users;
+create trigger validar_email_usuario
+  before insert or update of email on auth.users
+  for each row execute function public.validar_email_usuario();
 create trigger ao_criar_usuario
-  before insert on auth.users
+  after insert on auth.users
   for each row execute function public.ao_criar_usuario();
 
 -- O aluno só pode editar estes campos do próprio perfil (nunca pontos ou papel).
@@ -560,7 +570,7 @@ revoke execute on function public.eh_admin, public.eh_equipe, public.pode_ver_sa
 grant execute on function public.eh_admin, public.eh_equipe, public.pode_ver_sala to authenticated;
 
 -- Funções de gatilho: rodam sozinhas no banco, ninguém precisa chamá-las pela API.
-revoke execute on function public.ao_criar_usuario, public.ao_criar_sala, public.limite_mensagens, public.validar_perfil
+revoke execute on function public.validar_email_usuario, public.ao_criar_usuario, public.ao_criar_sala, public.limite_mensagens, public.validar_perfil
   from public, anon, authenticated;
 
 -- ---------------------------------------------------------------- dados iniciais
